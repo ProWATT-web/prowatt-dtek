@@ -1,0 +1,162 @@
+"""
+collect.py — збирає графіки відключень ДТЕК КРЕМ у JSON (запускається в GitHub Actions).
+
+Сайт ДТЕК захищений (Incapsula) і віддає дані лише справжньому браузеру, тому тут Playwright.
+Результат (папка data/):
+  schedule.json — {fetched_at, preset, fact}  (як на сторінці, без перетворень)
+  catalog.json  — {fetched_at, cities: {місто: {вулиця: {будинок: "3.1"}}}}
+  debug.json    — що знайдено/не знайдено (для діагностики)
+"""
+import asyncio
+import json
+import os
+import random
+import re
+import sys
+import time
+from datetime import datetime, timezone
+
+from playwright.async_api import async_playwright
+
+BASE = os.getenv("DTEK_BASE", "https://www.dtek-krem.com.ua").rstrip("/")
+OUT = sys.argv[1] if len(sys.argv) > 1 else "data"
+CFG = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json"), encoding="utf-8"))
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36")
+debug = {"started": datetime.now(timezone.utc).isoformat()}
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def norm(t):
+    t = (t or "").lower().replace("’", "").replace("'", "")
+    t = re.sub(r"[.,]", " ", t)
+    return " ".join(w for w in t.split() if w not in {"м", "с", "смт", "місто", "село", "селище"})
+
+
+def load(name):
+    try:
+        return json.load(open(os.path.join(OUT, name), encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def save(name, data):
+    os.makedirs(OUT, exist_ok=True)
+    with open(os.path.join(OUT, name), "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
+
+
+def group_of(entry):
+    for r in (entry or {}).get("sub_type_reason") or []:
+        m = re.search(r"(\d)\.(\d)", str(r))
+        if m:
+            return f"{m.group(1)}.{m.group(2)}"
+    return None
+
+
+async def post(page, fields, ajax, csrf):
+    return await page.evaluate(
+        """async ([fields, ajax, csrf]) => {
+            const body = Object.entries(fields)
+                .map(([k, v]) => encodeURIComponent(k) + '=' + encodeURIComponent(v)).join('&');
+            const headers = {'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+                             'X-Requested-With': 'XMLHttpRequest'};
+            if (csrf) headers['X-CSRF-Token'] = csrf;
+            const r = await fetch(ajax, {method: 'POST', headers, body, credentials: 'same-origin'});
+            const text = await r.text();
+            try { return {status: r.status, json: JSON.parse(text)}; }
+            catch (e) { return {status: r.status, text: text.slice(0, 300)}; }
+        }""", [fields, ajax, csrf])
+
+
+async def main():
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(
+            headless=True, args=["--disable-blink-features=AutomationControlled", "--no-sandbox"])
+        ctx = await browser.new_context(user_agent=UA, locale="uk-UA", timezone_id="Europe/Kyiv",
+                                        viewport={"width": 1366, "height": 900})
+        page = await ctx.new_page()
+        await page.goto(BASE + "/ua/shutdowns", wait_until="domcontentloaded", timeout=90000)
+
+        data = None
+        for _ in range(30):                       # до ~60 с чекаємо, поки пройде перевірка браузера
+            data = await page.evaluate(
+                "() => (window.DisconSchedule ? {preset: DisconSchedule.preset, fact: DisconSchedule.fact} : null)")
+            if data and (data.get("preset") or data.get("fact")):
+                break
+            await page.wait_for_timeout(2000)
+        html = await page.content()
+        debug["title"] = await page.title()
+        debug["html_len"] = len(html)
+        debug["incapsula_in_html"] = "incapsula" in html.lower()
+        debug["schedule_found"] = bool(data and (data.get("preset") or data.get("fact")))
+        if debug["schedule_found"]:
+            save("schedule.json", {"fetched_at": now(), "preset": data.get("preset"), "fact": data.get("fact")})
+        else:
+            debug["html_head"] = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))[:300]
+
+        csrf = await page.evaluate("() => (document.querySelector('meta[name=csrf-token]') || {}).content || null")
+        ajax = await page.evaluate("() => (document.querySelector('meta[name=ajaxUrl]') || {}).content || '/ua/ajax'")
+        debug.update(csrf_found=bool(csrf), ajax=ajax)
+
+        prev = load("catalog.json") or {}
+        age_h = 1e9
+        if prev.get("fetched_at"):
+            age_h = (time.time() - datetime.fromisoformat(prev["fetched_at"]).timestamp()) / 3600
+        need = (os.getenv("FORCE_CATALOG", "").lower() == "true" or not prev.get("cities")
+                or age_h > CFG.get("catalog_max_age_hours", 20))
+        debug["catalog_refresh"] = need
+        if need and debug["schedule_found"]:
+            await build_catalog(page, ajax, csrf, prev)
+        await browser.close()
+    save("debug.json", debug)
+    print(json.dumps(debug, ensure_ascii=False, indent=1))
+    if not debug["schedule_found"]:
+        sys.exit(1)
+
+
+async def build_catalog(page, ajax, csrf, prev):
+    res = await post(page, {"method": "getStreets"}, ajax, csrf)
+    streets = (res.get("json") or {}).get("streets") or {}
+    debug["streets_status"] = res.get("status")
+    debug["site_cities"] = len(streets)
+    if not streets:
+        debug["streets_raw"] = str(res)[:300]
+        return
+    wanted = {norm(c) for c in CFG["cities"]}
+    cities = {k: v for k, v in streets.items() if norm(k) in wanted}
+    debug["cities_matched"] = list(cities.keys())
+    out = dict((prev.get("cities") or {}))
+    errors = 0
+    sample = None
+    for city, names in cities.items():
+        out.setdefault(city, {})
+        for street in names:
+            try:
+                r = await post(page, {
+                    "method": "getHomeNum", "data[0][name]": "city", "data[0][value]": city,
+                    "data[1][name]": "street", "data[1][value]": street,
+                    "data[2][name]": "updateFact", "data[2][value]": time.strftime("%d.%m.%Y+%H:%M")},
+                    ajax, csrf)
+                houses = (r.get("json") or {}).get("data") or {}
+                if sample is None and houses:
+                    k = next(iter(houses))
+                    sample = {"street": street, "house": k, "entry": houses[k]}
+                if houses:
+                    out[city][street] = {h: g for h, e in houses.items() if (g := group_of(e))}
+            except Exception as exc:
+                errors += 1
+                debug.setdefault("errors", []).append(f"{street}: {type(exc).__name__}")
+                if errors > 40:
+                    break
+            await asyncio.sleep(CFG.get("pause_seconds", 0.5) + random.random() * 0.3)
+    debug["houses_sample"] = sample
+    debug["streets_total"] = sum(len(v) for v in out.values())
+    if debug["streets_total"]:
+        save("catalog.json", {"fetched_at": now(), "cities": out})
+
+
+asyncio.run(main())
