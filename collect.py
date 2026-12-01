@@ -84,11 +84,33 @@ async def main():
         data = None
         for _ in range(30):                       # до ~60 с чекаємо, поки пройде перевірка браузера
             data = await page.evaluate(
-                "() => (window.DisconSchedule ? {preset: DisconSchedule.preset, fact: DisconSchedule.fact} : null)")
+                """() => (typeof DisconSchedule !== 'undefined' && DisconSchedule)
+                    ? {keys: Object.keys(DisconSchedule), preset: DisconSchedule.preset, fact: DisconSchedule.fact}
+                    : null""")
             if data and (data.get("preset") or data.get("fact")):
                 break
             await page.wait_for_timeout(2000)
         html = await page.content()
+        if not (data and (data.get("preset") or data.get("fact"))):
+            # запасний варіант: JSON просто лежить у тексті сторінки
+            dec = json.JSONDecoder()
+            found = {}
+            for name in ("preset", "fact"):
+                m = re.search(r"DisconSchedule\.%s\s*=\s*" % name, html)
+                if m:
+                    try:
+                        found[name], _ = dec.raw_decode(html[m.end():])
+                    except ValueError:
+                        pass
+            if found:
+                data = found
+        debug["discon_keys"] = (data or {}).get("keys") if isinstance(data, dict) else None
+        names = sorted(set(re.findall(r"DisconSchedule\.(\w+)", html)))
+        debug["discon_names_in_html"] = names[:20]
+        debug["mentions"] = [re.sub(r"\s+", " ", html[max(0, m.start() - 60):m.start() + 160])
+                             for m in list(re.finditer(r"DisconSchedule|\"fact\"|\"preset\"", html))[:4]]
+        debug["window_hints"] = await page.evaluate(
+            """() => Object.keys(window).filter(k => /discon|schedule|fact|preset|outage/i.test(k)).slice(0, 15)""")
         debug["title"] = await page.title()
         debug["html_len"] = len(html)
         debug["incapsula_in_html"] = "incapsula" in html.lower()
@@ -109,7 +131,7 @@ async def main():
         need = (os.getenv("FORCE_CATALOG", "").lower() == "true" or not prev.get("cities")
                 or age_h > CFG.get("catalog_max_age_hours", 20))
         debug["catalog_refresh"] = need
-        if need and debug["schedule_found"]:
+        if need:
             await build_catalog(page, ajax, csrf, prev)
         await browser.close()
     save("debug.json", debug)
