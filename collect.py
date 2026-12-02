@@ -58,13 +58,14 @@ def group_of(entry):
 
 
 NOTICE_JS = r"""() => {
-  const rx = /(наразі|зараз|тимчасово)[^.]{0,100}(аварійн|екстрен|не\s+діє|не\s+діють|не\s+застосов)|графік\w*[^.]{0,80}(не\s+діє|не\s+діють|не\s+застосов|не\s+актуальн|скасов)|(аварійн|екстрен)\w*[^.]{0,60}(діють|запроваджен|застосов)/i;
+  const rx = /графік\w*[^.]{0,60}не\s+(діє|діють|застосову\w*|актуальн\w*)|(діють|запроваджен\w*|застосову\w*|введен\w*)\s+(екстрен|аварійн)\w*\s+(відключ|вимкн)|(наразі|зараз|тимчасово)\s+(діють|застосовуються|запроваджен\w*)[^.]{0,60}(аварійн|екстрен)|(екстрен|аварійн)\w*\s+(відключ|вимкн)\w*\s+(діють|застосовуються|запроваджен\w*)/i;
+  const info = /бажаєте|просимо ввести|введіть адресу|якщо немає світла|пошук адреси/i;
   const skip = ['SCRIPT', 'STYLE', 'NOSCRIPT', 'HEAD', 'TITLE'];
   let found = [];
   for (const el of document.querySelectorAll('body *')) {
     if (skip.includes(el.tagName) || el.children.length > 3) continue;
     const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
-    if (t.length >= 20 && t.length <= 500 && rx.test(t) && !found.includes(t)) found.push(t);
+    if (t.length >= 20 && t.length <= 400 && rx.test(t) && !info.test(t) && !found.includes(t)) found.push(t);
   }
   found = found.filter(t => !found.some(o => o !== t && t.includes(o))).slice(0, 5);
   const banners = [];
