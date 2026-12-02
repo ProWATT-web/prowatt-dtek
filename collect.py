@@ -57,6 +57,27 @@ def group_of(entry):
     return None
 
 
+NOTICE_JS = r"""() => {
+  const rx = /(наразі|зараз|тимчасово)[^.]{0,100}(аварійн|екстрен|не\s+діє|не\s+діють|не\s+застосов)|графік\w*[^.]{0,80}(не\s+діє|не\s+діють|не\s+застосов|не\s+актуальн|скасов)|(аварійн|екстрен)\w*[^.]{0,60}(діють|запроваджен|застосов)/i;
+  const skip = ['SCRIPT', 'STYLE', 'NOSCRIPT', 'HEAD', 'TITLE'];
+  let found = [];
+  for (const el of document.querySelectorAll('body *')) {
+    if (skip.includes(el.tagName) || el.children.length > 3) continue;
+    const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    if (t.length >= 20 && t.length <= 500 && rx.test(t) && !found.includes(t)) found.push(t);
+  }
+  found = found.filter(t => !found.some(o => o !== t && t.includes(o))).slice(0, 5);
+  const banners = [];
+  for (const el of document.querySelectorAll('[class*=alert],[class*=notice],[class*=warning],[class*=attention],[class*=announce],[class*=banner],[class*=info-block],[class*=message]')) {
+    const t = (el.innerText || '').replace(/\s+/g, ' ').trim();
+    if (t.length >= 20 && t.length <= 500 && !/cookie/i.test(t) && !banners.includes(t)) banners.push(t);
+  }
+  const lines = (document.body.innerText || '').split('\n').map(x => x.trim())
+      .filter(x => x.length >= 15 && x.length <= 300 && /аварій|екстрен|графік/i.test(x));
+  return {notice: found, banners: banners.slice(0, 6), lines: [...new Set(lines)].slice(0, 15)};
+}"""
+
+
 async def post(page, fields, ajax, csrf):
     return await page.evaluate(
         """async ([fields, ajax, csrf]) => {
@@ -115,8 +136,14 @@ async def main():
         debug["html_len"] = len(html)
         debug["incapsula_in_html"] = "incapsula" in html.lower()
         debug["schedule_found"] = bool(data and (data.get("preset") or data.get("fact")))
+        try:
+            found = await page.evaluate(NOTICE_JS)
+        except Exception as exc:
+            found = {"notice": [], "banners": [], "lines": [], "error": type(exc).__name__}
+        debug["notice_candidates"] = found
         if debug["schedule_found"]:
-            save("schedule.json", {"fetched_at": now(), "preset": data.get("preset"), "fact": data.get("fact")})
+            save("schedule.json", {"fetched_at": now(), "preset": data.get("preset"), "fact": data.get("fact"),
+                                   "notice": found.get("notice") or []})
         else:
             debug["html_head"] = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))[:300]
 
