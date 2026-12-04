@@ -58,7 +58,7 @@ def group_of(entry):
 
 
 NOTICE_JS = r"""() => {
-  const rx = /графік\w*[^.]{0,60}не\s+(діє|діють|застосову\w*|актуальн\w*)|(діють|запроваджен\w*|застосову\w*|введен\w*)\s+(екстрен|аварійн)\w*\s+(відключ|вимкн)|(наразі|зараз|тимчасово)\s+(діють|застосовуються|запроваджен\w*)[^.]{0,60}(аварійн|екстрен)|(екстрен|аварійн)\w*\s+(відключ|вимкн)\w*\s+(діють|застосовуються|запроваджен\w*)/i;
+  const rx = /графік[а-яіїєґ’']*[^.]{0,60}не\s+(діє|діють|застосову[а-яіїєґ’']*|актуальн[а-яіїєґ’']*)|(діють|запроваджен[а-яіїєґ’']*|застосову[а-яіїєґ’']*|введен[а-яіїєґ’']*)\s+(екстрен|аварійн)[а-яіїєґ’']*\s+(відключ|вимкн)|(наразі|зараз|тимчасово)\s+(діють|застосовуються|запроваджен[а-яіїєґ’']*)[^.]{0,60}(аварійн|екстрен)|(екстрен|аварійн)[а-яіїєґ’']*\s+(відключ|вимкн)[а-яіїєґ’']*\s+(діють|застосовуються|запроваджен[а-яіїєґ’']*)/i;
   const info = /бажаєте|просимо ввести|введіть адресу|якщо немає світла|пошук адреси/i;
   const skip = ['SCRIPT', 'STYLE', 'NOSCRIPT', 'HEAD', 'TITLE'];
   let found = [];
@@ -92,6 +92,79 @@ async def post(page, fields, ajax, csrf):
             try { return {status: r.status, json: JSON.parse(text)}; }
             catch (e) { return {status: r.status, text: text.slice(0, 300)}; }
         }""", [fields, ajax, csrf])
+
+
+TIME_RX = re.compile(r"(\d{1,2}):(\d{2})\s+(\d{2})\.(\d{2})\.(\d{4})")
+
+
+def classify(reason):
+    """Тип відключення за текстом причини на сайті ДТЕК."""
+    t = (reason or "").lower()
+    if re.search(r"екстрен|без\s+застосування", t):
+        return "emergency"          # аварійне без графіка
+    if re.search(r"ремонт|аварій", t):
+        return "repair"             # аварійні ремонтні роботи
+    if re.search(r"стабіліз|згідно\s+граф|погодинн", t):
+        return "planned"            # за графіком
+    return "other" if t else None
+
+
+def parse_status(entry):
+    """Поточне відключення будинку з запису getHomeNum. Назви полів сайт не документує,
+    тому читаємо гнучко й віддаємо сирий запис (raw) для діагностики."""
+    entry = entry if isinstance(entry, dict) else {}
+    texts = [v for v in entry.values() if isinstance(v, str)]
+    reason = next((v for v in texts if re.search(r"відключення|ремонт|аварій|екстрен", v, re.I)), "")
+    start = next((v for k, v in entry.items() if isinstance(v, str) and re.search(r"start|begin|початок", k, re.I)), "")
+    end = next((v for k, v in entry.items() if isinstance(v, str) and re.search(r"end|finish|restor|recover|кінець", k, re.I)), "")
+    if not start or not end:
+        times = TIME_RX.findall(json.dumps(entry, ensure_ascii=False))
+        fmt = lambda t: "%02d:%s %s.%s.%s" % (int(t[0]), t[1], t[2], t[3], t[4])
+        if not start and times:
+            start = fmt(times[0])
+        if not end and len(times) > 1:
+            end = fmt(times[1])
+    kind = classify(reason)
+    return {"kind": kind, "active": bool(kind or start), "reason": reason, "start": start, "end": end}
+
+
+async def collect_status(page, ajax, csrf):
+    """Поточні відключення для адрес зі списку watch у config.json (станції, які стежимо)."""
+    watch = load("watch.json") or CFG.get("watch") or []     # watch.json кладе workflow зі входу бота
+    watch = [w for w in watch if isinstance(w, dict) and w.get("city") and w.get("street") and w.get("house")]
+    if not watch:
+        return
+    items, errors = [], []
+    by_street = {}
+    for w in watch:
+        by_street.setdefault((w.get("city"), w.get("street")), []).append(w)
+    for (city, street), ws in by_street.items():
+        try:
+            r = await post(page, {
+                "method": "getHomeNum", "data[0][name]": "city", "data[0][value]": city,
+                "data[1][name]": "street", "data[1][value]": street,
+                "data[2][name]": "updateFact", "data[2][value]": time.strftime("%d.%m.%Y+%H:%M")},
+                ajax, csrf)
+            houses = (r.get("json") or {}).get("data") or {}
+            if not houses:
+                errors.append(f"{city}, {street}: порожня відповідь ({r.get('status')})")
+                continue
+            for w in ws:
+                entry = houses.get(str(w.get("house")))
+                if entry is None:
+                    errors.append(f"{city}, {street}, {w.get('house')}: будинку немає у відповіді")
+                    continue
+                st = parse_status(entry)
+                items.append({"station": w.get("station"), "name": w.get("name"), "city": city, "street": street,
+                              "house": w.get("house"), "group": group_of(entry), **st, "raw": entry})
+        except Exception as exc:
+            errors.append(f"{city}, {street}: {type(exc).__name__}")
+        await asyncio.sleep(CFG.get("pause_seconds", 0.5) + random.random() * 0.3)
+    debug["status_items"] = len(items)
+    if errors:
+        debug["status_errors"] = errors[:20]
+    if items or not errors:
+        save("status.json", {"fetched_at": now(), "items": items})
 
 
 async def main():
@@ -151,6 +224,11 @@ async def main():
         csrf = await page.evaluate("() => (document.querySelector('meta[name=csrf-token]') || {}).content || null")
         ajax = await page.evaluate("() => (document.querySelector('meta[name=ajaxUrl]') || {}).content || '/ua/ajax'")
         debug.update(csrf_found=bool(csrf), ajax=ajax)
+
+        try:
+            await collect_status(page, ajax, csrf)
+        except Exception as exc:
+            debug["status_fail"] = type(exc).__name__
 
         prev = load("catalog.json") or {}
         age_h = 1e9
