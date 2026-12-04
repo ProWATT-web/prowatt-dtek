@@ -9,6 +9,10 @@ on:
         description: "Перезібрати каталог будинків"
         type: boolean
         default: false
+      watch:
+        description: "Адреси станцій (JSON, передає бот)"
+        type: string
+        default: ""
 
 permissions:
   contents: write
@@ -29,6 +33,12 @@ jobs:
           mkdir -p data
           git clone --depth 1 --branch data "https://github.com/${{ github.repository }}.git" data_prev || true
           [ -d data_prev ] && cp -r data_prev/*.json data/ 2>/dev/null || true
+
+      - name: Список адрес від бота
+        env:
+          WATCH_INPUT: ${{ github.event.inputs.watch }}
+        run: |
+          if [ -n "$WATCH_INPUT" ]; then printf '%s' "$WATCH_INPUT" > data/watch.json; fi
 
       - uses: actions/setup-python@v5
         with:
