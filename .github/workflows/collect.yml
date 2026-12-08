@@ -1,0 +1,79 @@
+name: collect
+
+on:
+  schedule:
+    - cron: "*/20 * * * *"
+  workflow_dispatch:
+    inputs:
+      force_catalog:
+        description: "Перезібрати каталог будинків"
+        type: boolean
+        default: false
+      watch:
+        description: "Адреси станцій (зашифровано, передає бот)"
+        type: string
+        default: ""
+
+permissions:
+  contents: write
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Попередні дані (гілка data)
+        run: |
+          mkdir -p data
+          git clone --depth 1 --branch data "https://github.com/${{ github.repository }}.git" data_prev || true
+          [ -d data_prev ] && cp -r data_prev/*.json data_prev/*.enc data/ 2>/dev/null || true
+          rm -f data/watch.json
+
+      - name: Список адрес від бота (зашифрований)
+        env:
+          WATCH_INPUT: ${{ github.event.inputs.watch }}
+        run: |
+          if [ -n "$WATCH_INPUT" ]; then printf '%s' "$WATCH_INPUT" > data/watch.enc; fi
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Кеш браузера Playwright
+        id: pwcache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-v1
+
+      - name: Playwright
+        run: |
+          pip install playwright
+          if [ "${{ steps.pwcache.outputs.cache-hit }}" = "true" ]; then
+            python -m playwright install-deps chromium
+          else
+            python -m playwright install --with-deps chromium
+          fi
+
+      - name: Збір даних
+        env:
+          FORCE_CATALOG: ${{ github.event.inputs.force_catalog }}
+          WATCH_KEY: ${{ secrets.WATCH_KEY }}
+        run: python collect.py data
+
+      - name: Публікація в гілку data
+        run: |
+          cd data
+          rm -rf .git
+          git init -b data
+          git config user.name "collector"
+          git config user.email "collector@users.noreply.github.com"
+          git add -A
+          git commit -m "DTEK data $(date -u +%FT%TZ)"
+          git push --force "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" data
