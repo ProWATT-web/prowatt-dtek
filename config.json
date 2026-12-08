@@ -1,0 +1,9 @@
+{
+  "cities": [
+    "Буча",
+    "Ірпінь"
+  ],
+  "catalog_max_age_hours": 20,
+  "pause_seconds": 0.5,
+  "watch": []
+}
