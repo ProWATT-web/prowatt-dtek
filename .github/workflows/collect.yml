@@ -46,20 +46,15 @@ jobs:
           python-version: "3.12"
 
       - name: Кеш браузера Playwright
-        id: pwcache
         uses: actions/cache@v4
         with:
           path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-v1
+          key: playwright-${{ runner.os }}-1.49.1
 
       - name: Playwright
         run: |
-          pip install playwright
-          if [ "${{ steps.pwcache.outputs.cache-hit }}" = "true" ]; then
-            python -m playwright install-deps chromium
-          else
-            python -m playwright install --with-deps chromium
-          fi
+          pip install playwright==1.49.1
+          python -m playwright install --with-deps chromium
 
       - name: Збір даних
         env:
