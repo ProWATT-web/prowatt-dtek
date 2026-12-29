@@ -391,6 +391,13 @@ async def main():
         except Exception as exc:
             found = {"notice": [], "banners": [], "lines": [], "error": type(exc).__name__}
         debug["notice_candidates"] = found
+        texts = (found.get("notice") or []) + (found.get("banners") or []) + (found.get("lines") or [])
+        emergency_txt = next((t for t in texts if re.search(r"екстрен", t, re.I) and re.search(r"не\s+діють", t, re.I)), None)
+        if not emergency_txt and not debug["schedule_found"]:
+            # графіка на сторінці немає, а про екстрені відключення написано — це той самий випадок
+            emergency_txt = next((t for t in texts if re.search(r"екстрен", t, re.I)), None)
+        save("notice.json", {"fetched_at": now(), "emergency": bool(emergency_txt),
+                             "schedule_found": debug["schedule_found"], "text": (emergency_txt or "")[:300]})
         if debug["schedule_found"]:
             save("schedule.json", {"fetched_at": now(), "preset": data.get("preset"), "fact": data.get("fact"),
                                    "notice": found.get("notice") or []})
@@ -418,8 +425,14 @@ async def main():
         await browser.close()
     save("debug.json", debug)
     print(json.dumps(debug, ensure_ascii=False, indent=1))
+    # Коли діють екстрені відключення (за наказом Укренерго), ДТЕК прибирає графік зі сторінки.
+    # Це не збій збирача: статуси за адресами все одно зібрано й мають бути опубліковані.
+    status_ok = "status_fail" not in debug and (debug.get("status_items") or 0) > 0
     if not debug["schedule_found"]:
-        sys.exit(1)
+        if status_ok:
+            print("Графіка на сторінці немає (екстрені відключення?), статуси зібрано — публікуємо без нього")
+        else:
+            sys.exit(1)
 
 
 async def build_catalog(page, ajax, csrf, prev):
