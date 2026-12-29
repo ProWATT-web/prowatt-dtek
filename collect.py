@@ -285,12 +285,77 @@ async def collect_kem(ctx, watch):
     return items, errors
 
 
+def _street_key(t):
+    t = re.sub(r"\b(вулиця|вул|провулок|пров|проспект|просп|бульвар|бульв|площа|пл|узвіз|шосе)\b\.?", " ", (t or "").lower())
+    return norm(t)
+
+
+async def fill_wanted(page, ajax, csrf, wants):
+    """Додає до каталогу будинки лише тих вулиць, на яких стоять наші станції (а не всі вулиці міста).
+    Назви міста й вулиці беремо з відповіді сайту (getStreets), порівнюємо без урахування «вул.»/«м.»."""
+    import difflib
+    res = await post(page, {"method": "getStreets"}, ajax, csrf)
+    site = (res.get("json") or {}).get("streets") or {}
+    if not site:
+        debug["fill_wanted"] = "getStreets порожній"
+        return
+    cat = load("catalog.json") or {}
+    cities = cat.get("cities") or {}
+    done, added = set(), 0
+    for w in wants:
+        key = (norm(w["city"]), _street_key(w["street"]))
+        if key in done:
+            continue
+        done.add(key)
+        cands = sorted([c for c in site if norm(c) == norm(w["city"])], key=lambda c: 0 if c.strip().lower().startswith("м") else 1)
+        found = None
+        for c in cands:
+            names = site[c] if isinstance(site[c], list) else list(site[c])
+            by_key = {_street_key(n): n for n in names}
+            k = _street_key(w["street"])
+            if k in by_key:
+                found = (c, by_key[k])
+            else:
+                m = difflib.get_close_matches(k, list(by_key), 1, 0.88)
+                if m:
+                    found = (c, by_key[m[0]])
+            if found:
+                break
+        if not found:
+            debug.setdefault("fill_wanted_miss", []).append(f"станція {w.get('station')}")
+            continue
+        city, street = found
+        r = await post(page, {
+            "method": "getHomeNum", "data[0][name]": "city", "data[0][value]": city,
+            "data[1][name]": "street", "data[1][value]": street,
+            "data[2][name]": "updateFact", "data[2][value]": time.strftime("%d.%m.%Y+%H:%M")},
+            ajax, csrf)
+        houses = (r.get("json") or {}).get("data") or {}
+        got = {h: g for h, e in houses.items() if (g := group_of(e))}
+        if got:
+            cities.setdefault(city, {})[street] = got
+            added += 1
+        else:
+            debug.setdefault("fill_wanted_empty", []).append(f"станція {w.get('station')}")
+        await asyncio.sleep(CFG.get("pause_seconds", 0.5))
+    debug["fill_wanted"] = {"запитано": len(done), "додано": added}
+    if added:
+        save("catalog.json", {"fetched_at": cat.get("fetched_at") or now(), "cities": cities})
+
+
 async def collect_status(page, ajax, csrf, ctx=None):
     """Поточні відключення для адрес зі списку watch (станції, які стежимо): Київщина і Київ."""
     watch = load_watch() or CFG.get("watch") or []             # watch.enc кладе workflow зі входу бота (зашифровано)
     watch = [w for w in watch if isinstance(w, dict) and w.get("city") and w.get("street") and w.get("house")]
+    wants = [w for w in watch if w.get("want") and not is_kyiv(w)]       # станції, чиї вулиці ще не в каталозі
+    watch = [w for w in watch if not w.get("want")]
     kem_watch = [w for w in watch if is_kyiv(w)]
     watch = [w for w in watch if not is_kyiv(w)]
+    if wants:
+        try:
+            await fill_wanted(page, ajax, csrf, wants)
+        except Exception as exc:
+            debug["fill_wanted_error"] = type(exc).__name__
     items, errors = [], []
     by_street = {}
     for w in watch:
