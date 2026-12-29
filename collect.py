@@ -421,7 +421,10 @@ async def main():
                 or age_h > CFG.get("catalog_max_age_hours", 20))
         debug["catalog_refresh"] = need
         if need:
-            await build_catalog(page, ajax, csrf, prev)
+            # ручний запуск (force_catalog) лише доповнює каталог відсутніми вулицями; повне оновлення — за віком
+            fill = os.getenv("FORCE_CATALOG", "").lower() == "true" and bool(prev.get("cities"))
+            debug["catalog_fill"] = fill
+            await build_catalog(page, ajax, csrf, prev, fill)
         await browser.close()
     save("debug.json", debug)
     print(json.dumps(debug, ensure_ascii=False, indent=1))
@@ -435,7 +438,7 @@ async def main():
             sys.exit(1)
 
 
-async def build_catalog(page, ajax, csrf, prev):
+async def build_catalog(page, ajax, csrf, prev, fill=False):
     res = await post(page, {"method": "getStreets"}, ajax, csrf)
     streets = (res.get("json") or {}).get("streets") or {}
     debug["streets_status"] = res.get("status")
@@ -451,7 +454,10 @@ async def build_catalog(page, ajax, csrf, prev):
     sample = None
     for city, names in cities.items():
         out.setdefault(city, {})
-        for street in names:
+        todo = [n for n in names if not out[city].get(n)] if fill else list(names)   # fill: лише вулиці, яких бракує
+        if fill:
+            debug.setdefault("fill_missing", {})[city] = len(todo)
+        for street in todo:
             try:
                 r = await post(page, {
                     "method": "getHomeNum", "data[0][name]": "city", "data[0][value]": city,
